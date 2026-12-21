@@ -9,8 +9,9 @@ use sha2::{Digest, Sha256};
 
 pub const DEFAULT_PASSWORD: &str = "admin";
 pub const DEFAULT_OPERATOR_PASSWORD: &str = "1234";
-/// The line's shared result folder and controller address.
-pub const DEFAULT_XML_DIR: &str = r"\\srint131\F\CISCO_FATP_TORQUE DATA\XMLBarcode";
+/// The line's shared result folder and controller address. The share the line's stations write
+/// to (line logs 2026-12-19..21, both stations); \\srint131\F was a different share.
+pub const DEFAULT_XML_DIR: &str = r"\\sriwdc1090\FATP\CISCO_FATP_TORQUE DATA\XMLBarcode";
 pub const DEFAULT_HOST: &str = "192.168.0.7";
 /// the controller's LAN module port, as in the vendor's own program
 pub const DEFAULT_TCP_PORT: &str = "23";
@@ -132,6 +133,40 @@ pub fn load_config(path: &Path, data_dir: &Path) -> Map<String, Value> {
         cfg.insert("op_salt".into(), Value::String(salt));
     }
     cfg
+}
+
+/// Saves `changes` into the settings file as it is on disk now. Only the keys changed are taken
+/// from `current` (what this run loaded): a value set in the file meanwhile, such as the result
+/// folder chosen in another window, is not put back to the one read at start-up. A file that is
+/// there but cannot be read as settings is kept beside it (`<name>.unreadable-<time>`) first.
+pub fn save_changes(path: &Path, changes: &Map<String, Value>, current: &Map<String, Value>) -> Result<(), String> {
+    let mut merged = current.clone();
+    match fs::read(path) {
+        Ok(bytes) => {
+            let parsed = std::str::from_utf8(&bytes).ok()
+                .and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok());
+            match parsed {
+                Some(Value::Object(disk)) => {
+                    for (k, v) in disk {
+                        merged.insert(k, v);
+                    }
+                }
+                _ => {
+                    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let keep = path.with_file_name(format!("{}.unreadable-{}", name, stamp));
+                    fs::copy(path, &keep).map_err(|e| format!("{}: {}", keep.display(), crate::engine::reason(&e)))?;
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        // there but not readable now (locked, no rights): never replace it blindly
+        Err(e) => return Err(format!("{}: {}", path.display(), crate::engine::reason(&e))),
+    }
+    for (k, v) in changes {
+        merged.insert(k.clone(), v.clone());
+    }
+    save_config(path, &merged)
 }
 
 /// Written through a temporary file, so a crash never leaves half a settings file.

@@ -496,6 +496,7 @@ struct Gui {
     /// the signal list last pushed to the window (only a change rebuilds it)
     io_events_n: usize,
     io_events_top: Option<String>,
+    done_parts: Vec<String>,
     animator: slint::Timer,
     // toasts
     toasts: Rc<VecModel<ToastData>>,
@@ -1998,6 +1999,15 @@ impl Gui {
             self.io_events_top = events.first().map(|s| s.to_string());
             store.set_io_events(ModelRc::new(VecModel::from(events)));
         }
+        let done_parts: Vec<String> = match self.st.get("done_parts") {
+            Some(Value::Array(a)) => a.iter().map(text).collect(),
+            _ => Vec::new(),
+        };
+        if done_parts != self.done_parts {
+            let model: Vec<SharedString> = done_parts.iter().map(|s| ss(s)).collect();
+            store.set_done_parts(ModelRc::new(VecModel::from(model)));
+            self.done_parts = done_parts;
+        }
         store.set_barcode_length(self.st("barcode_length", "0").parse::<f64>().unwrap_or(0.0) as i32);
         let screw = self.metric("screw");
         let parts: Vec<&str> = screw.0.split('/').map(str::trim).collect();
@@ -2459,6 +2469,7 @@ pub fn run(overrides: Map<String, Value>) {
         modeled_n: 0,
         io_events_n: 0,
         io_events_top: None,
+        done_parts: Vec::new(),
         animator: slint::Timer::default(),
         toasts,
         toast_id: 0,

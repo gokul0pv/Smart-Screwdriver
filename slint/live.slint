@@ -473,6 +473,35 @@ export component PartPanel inherits Box {
                 clicked => { Store.ask-reset-part(); }
             }
         }
+        // the last three parts completed, newest first
+        if Store.done-parts.length > 0: VerticalLayout {
+            padding-top: 0.5 * Theme.rem;
+            spacing: 0.15 * Theme.rem;
+            Text {
+                text: "Last completed";
+                color: Theme.faint;
+                font-size: 0.72 * Theme.rem;
+                font-weight: 600;
+            }
+            for part[i] in Store.done-parts: HorizontalLayout {
+                spacing: 0.4 * Theme.rem;
+                alignment: start;
+                Icon {
+                    path: Icons.pass;
+                    size: 0.8 * Theme.rem;
+                    color: Theme.green;
+                }
+                Text {
+                    text: part;
+                    color: i == 0 ? Theme.ink : Theme.faint;
+                    font-family: Theme.mono;
+                    font-size: 0.8 * Theme.rem;
+                    font-weight: i == 0 ? 600 : 400;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
         // eight screws to a row; a longer job carries on in the next row
         if Store.screws-total > 0: Rectangle {
             property <int> per-row: min(8, Store.screws-total);

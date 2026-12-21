@@ -34,6 +34,8 @@ const STEP_LO: usize = 13;
 const WIRE_MIN: f64 = 0.01;
 const WIRE_MAX: f64 = 499.99;
 const CURVE_MAX: usize = 800;
+/// a scan write the controller did not answer is sent again up to this many times
+const SCAN_WRITE_RETRIES: u8 = 2;
 
 pub type Outbox = Box<dyn FnMut(Value) + Send>;
 
@@ -152,6 +154,9 @@ fn tag(field: &Param) -> String {
 }
 
 const LAST_RESULT_FILE: &str = "last_result.txt";
+/// the last parts completed, newest first, shown on Live (kept over a restart)
+const DONE_PARTS_FILE: &str = "done_parts.txt";
+const DONE_PARTS_SHOWN: usize = 3;
 
 pub struct Studio {
     out: Outbox,
@@ -210,6 +215,8 @@ pub struct Studio {
     scan_write_sent: bool,
     /// a part was scanned before the running step was read: write it once it is
     scan_write_due: bool,
+    /// the scan write was sent again this many times because the controller did not answer it
+    scan_write_tries: u8,
     barcode: String,
     curve: VecDeque<[f64; 2]>,
     curve_active: bool,
@@ -284,6 +291,8 @@ impl Studio {
         let log_dir = data_dir.join("logs");
         let saved_result = std::fs::read_to_string(log_dir.join(LAST_RESULT_FILE))
             .map(|t| t.trim().to_string()).unwrap_or_default();
+        let done_parts: Vec<Value> = std::fs::read_to_string(log_dir.join(DONE_PARTS_FILE)).unwrap_or_default()
+            .lines().map(str::trim).filter(|l| !l.is_empty()).take(DONE_PARTS_SHOWN).map(|l| json!(l)).collect();
         let defaults = json!({"conn_mode": SERIAL, "conn_port": "", "conn_baud": "115200",
                               "conn_host": config::DEFAULT_HOST, "conn_tcpport": config::DEFAULT_TCP_PORT, "auto_connect": true});
         let mut link_prefs = Map::new();
@@ -333,6 +342,7 @@ impl Studio {
             restart_check: None,
             scan_write_sent: false,
             scan_write_due: false,
+            scan_write_tries: 0,
             barcode: String::new(),
             curve: VecDeque::new(),
             curve_active: false,
@@ -388,8 +398,22 @@ impl Studio {
         st.reset_controller();
         st.refresh_counts();
         st.update("csv_autosave", Value::Bool(st.csv_autosave));
+        st.update("done_parts", Value::Array(done_parts));
         st.refresh_barcode_rule();
         st
+    }
+
+    /// A part finished: it heads the list of the last parts completed on Live.
+    fn remember_done_part(&mut self, code: &str) {
+        let entry = format!("{} · {}", code, chrono::Local::now().format("%H:%M:%S"));
+        let mut list: Vec<Value> = self.state.get("done_parts").and_then(Value::as_array).cloned().unwrap_or_default();
+        list.insert(0, json!(entry));
+        list.truncate(DONE_PARTS_SHOWN);
+        let text: Vec<String> = list.iter().map(config::value_text).collect();
+        if std::fs::create_dir_all(&self.log_dir).is_ok() {
+            let _ = std::fs::write(self.log_dir.join(DONE_PARTS_FILE), text.join("\n") + "\n");
+        }
+        self.update("done_parts", Value::Array(list));
     }
 
     pub fn sender(&self) -> Sender<Inbox> {
@@ -716,6 +740,13 @@ impl Studio {
                 }
                 self.last_message_at = Some(Instant::now());
                 self.link("online", &format!("Connected · {}", endpoint));
+                // where results go, in the raw log of every session (a folder that changed shows)
+                let xml = if config::flag(&self.cfg, "xml_enabled", true) {
+                    self.xml_folder().to_string_lossy().into_owned()
+                } else {
+                    "off".into()
+                };
+                self.engine.note(&format!("SETTINGS XML folder: {} · settings file: {}", xml, self.cfg_path.display()));
                 for item in initial {
                     self.on_engine_event(item);
                 }
@@ -884,6 +915,17 @@ impl Studio {
             let screw = g(p, r100::SCREW).to_string();
             let at_start = screw.split_once('/').and_then(|(a, b)| Some((a.trim().parse::<i64>().ok()?, b.trim().parse::<i64>().ok()?)))
                 .map(|(r, t)| if self.screw_style == "done" { r == 0 } else { r == t });
+            // no ANS121: the controller dropped the write (line log 2026-12-21 17:22:49). Written
+            // again while the part has no screw yet, so it starts from the first screw.
+            let unanswered = self.scan_write_sent;
+            if at_start == Some(false) && unanswered && matches!(self.part_count, Some((0, _)))
+                && !self.barcode.is_empty() && self.scan_write_tries < SCAN_WRITE_RETRIES {
+                self.scan_write_tries += 1;
+                self.signal_event(&format!("Controller count did NOT restart after the scan write ({}) and the \
+                    controller did not answer it: written again (retry {} of {})", screw, self.scan_write_tries, SCAN_WRITE_RETRIES));
+                self.write_scan_step();
+                return;
+            }
             self.signal_event(&match at_start {
                 Some(true) => format!("Controller count is at the start after the scan write ({})", screw),
                 Some(false) => format!("Controller count did NOT restart after the scan write ({})", screw),
@@ -959,7 +1001,7 @@ impl Studio {
     /// instead of taking the new sequence's smaller total as its own and finishing early.
     /// `counted`: this frame is an OK result that is about to be counted. True when it moved.
     fn seq_moved(&mut self, job: &str, seq: &str, screw: &str, counted: bool) -> bool {
-        let now = (job.trim().to_string(), seq.trim().to_string());
+        let now = (jobseq_part(job), jobseq_part(seq));
         if now.0.is_empty() && now.1.is_empty() {
             return false;
         }
@@ -1646,7 +1688,7 @@ impl Studio {
         if job.trim().is_empty() && seq.trim().is_empty() {
             return;
         }
-        self.last_jobseq = Some((job.trim().to_string(), seq.trim().to_string()));
+        self.last_jobseq = Some((jobseq_part(job), jobseq_part(seq)));
     }
 
     /// The running job and sequence from the controller's heartbeat or last result.
@@ -2316,6 +2358,7 @@ impl Studio {
         self.set("part_file", "");
         self.set("scan_note", &format!("{} complete · scan the next part", done));
         self.engine.note(&format!("SIGNAL part {} complete", done));
+        self.remember_done_part(&done);
         self.part_count = None;
     }
 
@@ -2620,6 +2663,7 @@ impl Studio {
             return;
         }
         self.scan_write_due = true;
+        self.scan_write_tries = 0;
         if self.active_prog.is_none() {
             self.signal_event("Scan: the running step is not read yet; it is written once read");
             return;
@@ -2718,13 +2762,19 @@ impl Studio {
         }
     }
 
+    /// Only `changes` are written over the settings file as it is now (see config::save_changes):
+    /// an automatic save never puts back a value, such as the XML folder, from start-up.
     fn save_preferences(&mut self, changes: Map<String, Value>) -> Result<(), String> {
-        let mut new = self.cfg.clone();
-        for (k, v) in changes {
-            new.insert(k, v);
+        config::save_changes(&self.cfg_path, &changes, &self.cfg)?;
+        if let Some(dir) = changes.get("xml_dir").map(config::value_text) {
+            let before = config::text(&self.cfg, "xml_dir");
+            if dir.trim() != before.trim() {
+                self.engine.note(&format!("SETTINGS XML folder changed: {} -> {}", before, dir));
+            }
         }
-        config::save_config(&self.cfg_path, &new)?;
-        self.cfg = new;
+        for (k, v) in changes {
+            self.cfg.insert(k, v);
+        }
         Ok(())
     }
 
@@ -3268,6 +3318,13 @@ fn carry_readback(payload: &mut [String], rb: &[String], rtype: &str, read_safe:
             }
         }
     }
+}
+
+/// A job or sequence number as the controller sends it: the heartbeat says "1", a result "01"
+/// (line log 2026-12-21). Both are one sequence, so the number is compared, not the text.
+fn jobseq_part(text: &str) -> String {
+    let text = text.trim();
+    text.parse::<i64>().map(|n| n.to_string()).unwrap_or_else(|_| text.to_string())
 }
 
 fn open_controller(settings: &Map<String, Value>, cancel: &AtomicBool, log_dir: &Path, last_port: &str,
@@ -3895,6 +3952,125 @@ mod tests {
         app.setpoint_step(&rb("9.22"));
         assert_eq!(saved(&app), "9.22");
         assert_eq!(app.scan_program["1"].as_array().unwrap().len(), 21);
+    }
+
+    /// Live shows the last three parts completed, newest first, also after a restart.
+    #[test]
+    fn the_last_three_completed_parts_are_shown_and_kept() {
+        let t = temp();
+        let done = |app: &Studio| -> Vec<String> {
+            app.state["done_parts"].as_array().unwrap().iter()
+                .map(|v| v.as_str().unwrap().split(" · ").next().unwrap().to_string()).collect()
+        };
+        {
+            let (mut app, _) = studio(&t.0);
+            app.log_dir = t.0.join("logs");
+            app.csv_autosave = false;
+            assert!(done(&app).is_empty());
+            for (n, code) in ["FIC00000001", "FIC00000002", "FIC00000003", "FIC00000004"].iter().enumerate() {
+                app.scan(code).unwrap();
+                app.on_rx(&frame(&vendor_fields(&format!("{:010}", 500 + n), "OKALL", "00/01", "")), "DATA100", false);
+            }
+            assert_eq!(done(&app), vec!["FIC00000004", "FIC00000003", "FIC00000002"]);
+            // a part reset is not completed
+            app.scan("FIC00000005").unwrap();
+            app.reset_part().unwrap();
+            assert_eq!(done(&app), vec!["FIC00000004", "FIC00000003", "FIC00000002"]);
+        }
+        let (app, _) = studio(&t.0);
+        assert_eq!(done(&app), vec!["FIC00000004", "FIC00000003", "FIC00000002"]);
+    }
+
+    /// An automatic save (theme, the step a scan writes, the serial port) changes only its own
+    /// keys: a result folder set in the settings file meanwhile is not put back to an old one.
+    #[test]
+    fn an_automatic_save_keeps_the_folder_in_the_settings_file() {
+        let t = temp();
+        let (mut app, _) = studio(&t.0);
+        let path = t.0.join("settings.json");
+        let share = r"\\sriwdc1090\FATP\CISCO_FATP_TORQUE DATA\XMLBarcode";
+        let mut on_disk = app.cfg.clone();
+        on_disk.insert("xml_dir".into(), json!(share));
+        config::save_config(&path, &on_disk).unwrap();
+        app.request(&json!({"action": "appearance", "theme": "dark"})).unwrap();
+        let saved = config::load_config(&path, &t.0);
+        assert_eq!(config::text(&saved, "xml_dir"), share);
+        assert_eq!(config::text(&saved, "theme"), "dark");
+    }
+
+    /// A settings file that cannot be read as settings is kept beside the new one, never lost.
+    #[test]
+    fn an_unreadable_settings_file_is_kept_before_it_is_replaced() {
+        let t = temp();
+        let path = t.0.join("settings.json");
+        std::fs::write(&path, "{\"xml_dir\": \"D:\\\\Parts\", oops").unwrap();
+        let (mut app, _) = studio(&t.0);
+        app.request(&json!({"action": "appearance", "theme": "dark"})).unwrap();
+        let kept: Vec<String> = std::fs::read_dir(&t.0).unwrap().filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("settings.json.unreadable")).collect();
+        assert_eq!(kept.len(), 1, "{:?}", kept);
+        assert!(std::fs::read_to_string(t.0.join(&kept[0])).unwrap().contains("oops"));
+        assert_eq!(config::text(&config::load_config(&path, &t.0), "theme"), "dark");
+    }
+
+    /// Line log 2026-12-21 17:22:49: part FIC30510EU5 scanned at 12/15, the scan write got no
+    /// ANS121 and the count stayed at 12/15. It is written again while no screw has been driven.
+    #[test]
+    fn a_scan_write_the_controller_ignored_is_sent_again() {
+        use crate::engine::testing::{fake_controller, wait_for};
+        let t = temp();
+        let (mut app, _) = studio(&t.0);
+        app.csv_autosave = false;
+        let (port, got) = fake_controller();
+        app.engine.connect_tcp("127.0.0.1", port).unwrap();
+        app.link("online", "Connected");
+        app.on_rx(&req100("1", "0", "12/15"), "REQ100", false);
+        app.active_step = Some(1);
+        app.scan("FIC30510EU5").unwrap();
+        let rb: Vec<String> = ["1", "1", "******", "290", "2", "0.000", "5.0", "5.76", "1", "0.8", "999.9", "0.0",
+                               "6.34", "5.18", "+0", "10", "10", "0", "+0"].iter().map(|x| x.to_string()).collect();
+        app.setpoint_step(&rb);
+        assert_eq!(wait_for(&got, "CMD121", 1), 1);
+        // the heartbeat after the write: still 12/15, no ANS121 -> written again, twice at most
+        for tries in [2, 3, 3] {
+            app.restart_check = Some(Instant::now());
+            app.on_rx(&req100("1", "0", "12/15"), "REQ100", false);
+            assert_eq!(wait_for(&got, "CMD121", tries), tries);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(got.lock().unwrap().iter().filter(|(_, l)| l.contains("CMD121")).count(), 3);
+        // a new scan that the controller acknowledges is not written again
+        app.reset_part().unwrap();
+        app.scan("FIC30510CZP").unwrap();
+        app.setpoint_step(&rb);
+        assert_eq!(wait_for(&got, "CMD121", 4), 4);
+        app.on_engine_event(EngineEvent::Rx { body: "ANS121,1,1,".into(), hdr: "ANS121".into(), truncated: false });
+        app.restart_check = Some(Instant::now());
+        app.on_rx(&req100("1", "0", "15/15"), "REQ100", false);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(got.lock().unwrap().iter().filter(|(_, l)| l.contains("CMD121")).count(), 4);
+        app.engine.disconnect();
+    }
+
+    /// Line log 2026-12-21: the heartbeat names the sequence "1/1", each result "01/01". That is
+    /// one sequence: the part keeps its own count (15 screws), not the controller's 12 left.
+    #[test]
+    fn heartbeat_and_result_naming_one_sequence_differently_is_no_sequence_change() {
+        let t = temp();
+        let (mut app, _) = studio(&t.0);
+        app.csv_autosave = false;
+        app.cfg.insert("barcode_required".into(), json!(true));
+        app.on_rx(&req100_seq("1", "1", "12/15"), "REQ100", false);
+        app.scan("FIC30510EU5").unwrap();
+        for (n, left) in (0..12).rev().enumerate() {
+            let screw = format!("{:02}/15", left);
+            let status = if left == 0 { "OKALL" } else { "OK___" };
+            app.on_rx(&frame(&vendor_fields(&format!("{:010}", 4522 + n), status, &screw, "")), "DATA100", false);
+            app.on_rx(&req100_seq("1", "1", &format!("{}/15", left)), "REQ100", false);
+        }
+        assert_eq!(app.get("barcode"), "FIC30510EU5", "the part closed after 12 of its 15 screws");
+        assert_eq!(app.get("screw"), "3 / 15  ·  remaining");
     }
 
     #[test]

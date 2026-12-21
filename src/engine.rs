@@ -92,10 +92,17 @@ fn quick_ack(_sock: &TcpStream) -> bool {
     false
 }
 
+/// The controller ignores a command that comes too soon after the frame the PC sent before it
+/// (line logs 2026-12-19..21: within 50 ms of the auto-ack, 278 of 313 scan writes and 32 of 50
+/// step reads got no answer; 200 ms or more after it, every one was answered).
+pub const COMMAND_GAP: Duration = Duration::from_millis(200);
+
 struct Shared {
     running: AtomicBool,
     auto_ack: AtomicBool,
     writer: Mutex<Option<Link>>,
+    /// when the last frame went out (set while the writer is held)
+    last_tx: Mutex<Option<Instant>>,
     raw: Mutex<Option<File>>,
     rx: AtomicU64,
     tx: AtomicU64,
@@ -127,11 +134,27 @@ impl Shared {
     fn send_frame(&self, frame: &str, source: &str) -> bool {
         let data: Vec<u8> = frame.chars().map(|c| if c.is_ascii() { c as u8 } else { b'?' })
             .chain(*b"\r\n").collect();
+        // acks answer the controller and go at once; a command waits for COMMAND_GAP after
+        // whatever went out last. The wait is outside the writer lock, so acks are never held up.
+        let paced = source != "auto-ack";
         let result = {
-            let mut guard = match self.writer.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
+            let mut guard = loop {
+                let guard = match self.writer.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                let last = *self.last_tx.lock().unwrap_or_else(|p| p.into_inner());
+                let wait = match last {
+                    Some(at) if paced => COMMAND_GAP.saturating_sub(at.elapsed()),
+                    _ => Duration::ZERO,
+                };
+                if wait.is_zero() {
+                    break guard;
+                }
+                drop(guard);
+                thread::sleep(wait);
             };
+            *self.last_tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
             match guard.as_mut() {
                 None => {
                     drop(guard);
@@ -178,6 +201,7 @@ impl Engine {
                 running: AtomicBool::new(false),
                 auto_ack: AtomicBool::new(true),
                 writer: Mutex::new(None),
+                last_tx: Mutex::new(None),
                 raw: Mutex::new(None),
                 rx: AtomicU64::new(0),
                 tx: AtomicU64::new(0),
@@ -513,9 +537,81 @@ pub fn candidate_ports(preferred: &str) -> Vec<String> {
     ports.into_iter().map(|p| p.2).collect()
 }
 
+/// A controller on a local socket for tests: every line the app sends, with when it arrived.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    pub type Received = Arc<Mutex<Vec<(Instant, String)>>>;
+
+    pub fn fake_controller() -> (u16, Received) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let got: Received = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&got);
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else { return };
+            let (mut buf, mut line) = ([0u8; 4096], Vec::new());
+            while let Ok(n) = sock.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                for &b in &buf[..n] {
+                    if b == b'\n' {
+                        let text = String::from_utf8_lossy(&line).trim().to_string();
+                        sink.lock().unwrap().push((Instant::now(), text));
+                        line.clear();
+                    } else {
+                        line.push(b);
+                    }
+                }
+            }
+        });
+        (port, got)
+    }
+
+    /// Waits up to 3 s for `n` lines that contain `what`.
+    pub fn wait_for(got: &Received, what: &str, n: usize) -> usize {
+        let end = Instant::now() + Duration::from_secs(3);
+        loop {
+            let seen = got.lock().unwrap().iter().filter(|(_, l)| l.contains(what)).count();
+            if seen >= n || Instant::now() >= end {
+                return seen;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Line logs 2026-12-19..21: a command sent within ~40 ms of the frame before it (mostly the
+    /// auto-ack of the answer it followed) was dropped by the controller: scan writes 278 of 313
+    /// lost under 50 ms, none of 21 at 200 ms or more. Acks themselves go out at once.
+    #[test]
+    fn a_command_waits_after_the_frame_before_it_and_acks_do_not_wait() {
+        let (port, got) = testing::fake_controller();
+        let dir = std::env::temp_dir().join(format!("kltcg-engine-{}", crate::config::token_hex(6)));
+        let mut engine = Engine::new(&dir);
+        engine.connect_tcp("127.0.0.1", port).unwrap();
+        assert!(engine.send_frame("{CMD100,1,1,}", "auto-ack"));
+        assert!(engine.send_frame("{CMD121,1,1,}", "scan write"));
+        assert!(engine.send_frame("{CMD100,2,1,}", "auto-ack"));
+        assert_eq!(testing::wait_for(&got, "CMD", 3), 3);
+        let g = got.lock().unwrap().clone();
+        engine.disconnect();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(g[1].1.starts_with("{CMD121"), "{:?}", g);
+        let gap = g[1].0 - g[0].0;
+        assert!(gap >= Duration::from_millis(180), "command only {:?} after the ack", gap);
+        let ack = g[2].0 - g[1].0;
+        assert!(ack < Duration::from_millis(100), "ack held back {:?}", ack);
+    }
 
     #[test]
     fn every_controller_request_is_acknowledged() {

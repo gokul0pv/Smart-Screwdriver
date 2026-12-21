@@ -177,6 +177,8 @@ export global Store {
     callback tcg-show-key(string);
     in property <string> io-tone;
     in property <[string]> io-events;
+    // the last three parts completed ("barcode · time"), newest first
+    in property <[string]> done-parts;
     in property <int> barcode-length;
     in property <int> screws-total;
     in property <int> screws-done;
